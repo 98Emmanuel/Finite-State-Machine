@@ -43,6 +43,7 @@
 /* Private variables ---------------------------------------------------------*/
 TIM_HandleTypeDef htim2;
 TIM_HandleTypeDef htim6;
+TIM_HandleTypeDef htim7;
 
 UART_HandleTypeDef huart2;
 
@@ -59,6 +60,26 @@ float distance;
 
 char msg[64];
 
+typedef enum{
+	IDLE,
+	TRIG_LOW,
+	TRIG_HIGH,
+	RISING_WAIT,
+	FALLING_WAIT,
+	DONE
+}Us_state;
+
+Us_state us_state = IDLE;
+
+typedef enum{
+	EVENT_NONE,
+	RISING_EDGE,
+	FALLING_EDGE
+}IC_Event;
+
+
+volatile IC_Event event = EVENT_NONE;
+
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -67,9 +88,11 @@ static void MX_GPIO_Init(void);
 static void MX_USART2_UART_Init(void);
 static void MX_TIM2_Init(void);
 static void MX_TIM6_Init(void);
+static void MX_TIM7_Init(void);
 /* USER CODE BEGIN PFP */
 
 void delay_us(uint16_t us);
+void UltrasonicTask(void);
 
 /* USER CODE END PFP */
 
@@ -110,9 +133,12 @@ int main(void)
   MX_USART2_UART_Init();
   MX_TIM2_Init();
   MX_TIM6_Init();
+  MX_TIM7_Init();
   /* USER CODE BEGIN 2 */
 
   HAL_TIM_Base_Start(&htim6);
+
+  HAL_TIM_Base_Start(&htim7);
 
   HAL_TIM_IC_Start_IT(&htim2, TIM_CHANNEL_1);
 
@@ -126,29 +152,44 @@ int main(void)
 
     /* USER CODE BEGIN 3 */
 
-	  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_3, GPIO_PIN_RESET);
-	  delay_us(2);
+//	  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_3, GPIO_PIN_RESET);
+//	  delay_us(2);
+//
+//	  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_3, GPIO_PIN_SET);
+//	  delay_us(10);
+//
+//	  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_3, GPIO_PIN_RESET);
+//
+//
+//
+//	  if(measurementReady){
+//		  measurementReady = 0;
+//
+//		  time = IC_Value2 - IC_Value1;
+//
+//		  distance = time / 58;
+//
+//		  int len = snprintf(msg, sizeof(msg), "This is the distance: %0.2lf", distance);
+//
+//		  HAL_UART_Transmit(&huart2, (uint8_t *)msg, len, HAL_MAX_DELAY);
+//
+//		  HAL_Delay(500);
+//	  }
+	  static uint32_t main_timer = 0;
 
-	  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_3, GPIO_PIN_SET);
-	  delay_us(10);
 
-	  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_3, GPIO_PIN_RESET);
+	  UltrasonicTask();
 
 
 
-	  if(measurementReady){
-		  measurementReady = 0;
-
-		  time = IC_Value2 - IC_Value1;
-
-		  distance = time / 58;
+	  if(HAL_GetTick() - main_timer >=500){
+		  char msg[64];
 
 		  int len = snprintf(msg, sizeof(msg), "This is the distance: %0.2lf", distance);
 
 		  HAL_UART_Transmit(&huart2, (uint8_t *)msg, len, HAL_MAX_DELAY);
-
-		  HAL_Delay(500);
-	  }
+		  main_timer = HAL_GetTick();
+	  }   // Im trying to implement delay in a non blocking format
 
   }
   /* USER CODE END 3 */
@@ -300,6 +341,44 @@ static void MX_TIM6_Init(void)
 }
 
 /**
+  * @brief TIM7 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_TIM7_Init(void)
+{
+
+  /* USER CODE BEGIN TIM7_Init 0 */
+
+  /* USER CODE END TIM7_Init 0 */
+
+  TIM_MasterConfigTypeDef sMasterConfig = {0};
+
+  /* USER CODE BEGIN TIM7_Init 1 */
+
+  /* USER CODE END TIM7_Init 1 */
+  htim7.Instance = TIM7;
+  htim7.Init.Prescaler = 79;
+  htim7.Init.CounterMode = TIM_COUNTERMODE_UP;
+  htim7.Init.Period = 65535;
+  htim7.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+  if (HAL_TIM_Base_Init(&htim7) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sMasterConfig.MasterOutputTrigger = TIM_TRGO_RESET;
+  sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
+  if (HAL_TIMEx_MasterConfigSynchronization(&htim7, &sMasterConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN TIM7_Init 2 */
+
+  /* USER CODE END TIM7_Init 2 */
+
+}
+
+/**
   * @brief USART2 Initialization Function
   * @param None
   * @retval None
@@ -390,6 +469,8 @@ void HAL_TIM_IC_CaptureCallback(TIM_HandleTypeDef *htim)
 
 		  firstEdgeCapatured = 1;
 
+		  event = 	RISING_EDGE;
+
 		  __HAL_TIM_SET_CAPTUREPOLARITY(&htim2, TIM_CHANNEL_1, TIM_INPUTCHANNELPOLARITY_FALLING);
 	  }
 
@@ -398,12 +479,73 @@ void HAL_TIM_IC_CaptureCallback(TIM_HandleTypeDef *htim)
 
 		  firstEdgeCapatured = 0;
 
+		  event = FALLING_EDGE;
+
 		  measurementReady = 1;
 
 		  __HAL_TIM_SET_CAPTUREPOLARITY(&htim2, TIM_CHANNEL_1, TIM_INPUTCHANNELPOLARITY_RISING);
 	  }
 
   }
+}
+
+
+//I want to convert this into Finite State Machine
+
+void UltrasonicTask(void){
+
+	static uint32_t us_timer = 0;
+
+	switch(us_state){
+	case IDLE:
+		HAL_GPIO_WritePin(GPIOB, GPIO_PIN_3, GPIO_PIN_RESET);
+		us_timer = __HAL_TIM_GET_COUNTER(&htim7);
+		us_state = TRIG_LOW;
+		break;
+
+	case TRIG_LOW:
+		if(__HAL_TIM_GET_COUNTER(&htim7) - us_timer >= 2 ){
+			HAL_GPIO_WritePin(GPIOB, GPIO_PIN_3, GPIO_PIN_SET);
+			us_timer = __HAL_TIM_GET_COUNTER(&htim7);
+			us_state = TRIG_HIGH;
+		}
+		break;
+
+	case TRIG_HIGH:
+		if(__HAL_TIM_GET_COUNTER(&htim7) - us_timer >= 10){
+			HAL_GPIO_WritePin(GPIOB, GPIO_PIN_3, GPIO_PIN_RESET);
+			us_state = RISING_WAIT;
+		}
+		break;
+
+	case RISING_WAIT:
+		if(event == RISING_EDGE){
+			event = EVENT_NONE;
+			us_timer = __HAL_TIM_GET_COUNTER(&htim7);
+			us_state = FALLING_WAIT;
+		}
+		break;
+
+	case FALLING_WAIT:
+		if(event == FALLING_EDGE){
+			event = EVENT_NONE;
+//			time = __HAL_TIM_GET_COUNTER(&htim7) - us_timer;
+			time = IC_Value2 - IC_Value1;
+			us_timer = __HAL_TIM_GET_COUNTER(&htim7);
+
+			distance = time * 0.034 / 2;
+			us_state = DONE;
+		}
+		break;
+
+	case DONE:
+
+		if(__HAL_TIM_GET_COUNTER(&htim7) - us_timer >= 60000){
+			us_state = IDLE;
+		}
+		break;
+
+	}
 }
 
 
